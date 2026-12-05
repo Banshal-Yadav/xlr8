@@ -714,13 +714,13 @@ const LANGS = {
   c: { kw: "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false NULL", line: "//", block: true },
   java: { kw: "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for if implements import instanceof int interface long native new null package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false var record", line: "//", block: true },
   sh: { kw: "if then else elif fi for while until do done case esac function in select time coproc return exit export local readonly declare set unset shift source alias", line: "#", block: false },
-  yaml: { kw: "true false null yes no on off", line: "#", block: false },
-  toml: { kw: "true false", line: "#", block: false },
-  json: { kw: "true false null", line: null, block: false },
+  yaml: { kw: "true false null yes no on off", line: "#", block: false, ci: true },
+  toml: { kw: "true false", line: "#", block: false, ci: true },
+  json: { kw: "true false null", line: null, block: false, ci: true },
   md: { kw: "", line: null, block: false },
   html: { kw: "", line: null, block: true },
   css: { kw: "", line: null, block: true },
-  sql: { kw: "select from where insert into values update set delete create table index view drop alter add primary key foreign references not null unique check default join left right inner outer full on as and or in like between order by group having limit offset union all distinct count sum avg min max", line: "--", block: true },
+  sql: { kw: "select from where insert into values update set delete create table index view drop alter add primary key foreign references not null unique check default join left right inner outer full on as and or in like between order by group having limit offset union all distinct count sum avg min max", line: "--", block: true, ci: true },
   rb: { kw: "alias and begin break case class def defined do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield", line: "#", block: true },
   php: { kw: "abstract and array as break callable case catch class clone const continue declare default die do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile enum extends final finally fn for foreach function global goto if implements include instanceof interface isset list match namespace new or print private protected public readonly require return static switch throw trait try unset use var while yield true false null", line: "//", block: true },
   swift: { kw: "associatedtype class deinit enum extension fileprivate func import init inout internal let open operator private protocol public rethrows static struct subscript typealias var break case continue default defer else fallthrough for guard if in repeat return switch where while as Any catch false is nil super self Self throw throws true try", line: "//", block: true },
@@ -756,151 +756,158 @@ function kwSet(lang) {
   return s;
 }
 // per-line highlighter; state: 0 normal, 1 in block comment, 2 in multiline string
-function hlLine(line, lang, stIn) {
+// longest line worth tokenizing. a single 1 MB minified line cost ~300 ms
+// before first paint, so anything past this stays plain text
+const HL_MAX = 600;
+
+// one pass over a line. appends [class, text] pairs to `out` when given and
+// returns the state the next line starts in. out = null keeps it state-only, so
+// a whole-file pre-scan stays cheap. states: 0 normal, 1 block comment,
+// 2 python triple quote, 3 js template literal, 4 html comment, 10+n rust raw
+// string opened with n hashes.
+function hlScan(line, lang, stIn, out) {
   const cfg = lang ? LANGS[lang] : null;
-  if (!cfg || (!cfg.line && !cfg.block && !kwSet(lang).size)) return { html: esc(line), st: stIn };
-  const kws = kwSet(lang);
-  let out = "", i = 0, st = stIn;
+  const kws = cfg ? kwSet(lang) : null;
+  const emit = (c, t) => { if (out && t) out.push([c, t]); };
   const L = line.length;
+  if (!cfg || L > HL_MAX || (!cfg.line && !cfg.block && !kws.size)) {
+    emit("", line);
+    // a long or unparsed line can still end the comment it sits inside
+    if (stIn === 1) return line.indexOf("*/") >= 0 ? 0 : 1;
+    if (stIn === 4) return line.indexOf("-->") >= 0 ? 0 : 4;
+    return stIn;
+  }
+  const ci = !!cfg.ci;
+  // state-only pass: nothing but an unclosed quote or comment start can be
+  // carried to the next line, so lines without one skip the rest of the scan
+  if (!out && !stIn && !/["'`]|\/\*|<!--/.test(line)) return 0;
+  let st = stIn, i = 0;
   while (i < L) {
     if (st === 1) { // block comment
-      const end = cfg.block ? line.indexOf("*/", i) : -1;
-      if (end === -1) { out += '<span class="c">' + esc(line.slice(i)) + "</span>"; return { html: out, st: 1 }; }
-      out += '<span class="c">' + esc(line.slice(i, end + 2)) + "</span>";
-      i = end + 2; st = 0; continue;
+      const end = line.indexOf("*/", i);
+      if (end === -1) { emit("c", line.slice(i)); return 1; }
+      emit("c", line.slice(i, end + 2)); i = end + 2; st = 0; continue;
     }
-    if (st === 2) { // triple / multiline string (python)
+    if (st === 2) { // python triple-quoted string
       const end = line.indexOf('"""', i);
-      if (end === -1) { out += '<span class="s">' + esc(line.slice(i)) + "</span>"; return { html: out, st: 2 }; }
-      out += '<span class="s">' + esc(line.slice(i, end + 3)) + "</span>";
-      i = end + 3; st = 0; continue;
+      if (end === -1) { emit("s", line.slice(i)); return 2; }
+      emit("s", line.slice(i, end + 3)); i = end + 3; st = 0; continue;
+    }
+    if (st === 3) { // template literal that started on an earlier line
+      const end = line.indexOf("`", i);
+      if (end === -1) { emit("s", line.slice(i)); return 3; }
+      emit("s", line.slice(i, end + 1)); i = end + 1; st = 0; continue;
+    }
+    if (st === 4) { // html comment
+      const end = line.indexOf("-->", i);
+      if (end === -1) { emit("c", line.slice(i)); return 4; }
+      emit("c", line.slice(i, end + 3)); i = end + 3; st = 0; continue;
+    }
+    if (st >= 10) { // rust raw string, st - 10 is how many hashes close it
+      const close = '"' + "#".repeat(st - 10);
+      const end = line.indexOf(close, i);
+      if (end === -1) { emit("s", line.slice(i)); return st; }
+      emit("s", line.slice(i, end + close.length)); i = end + close.length; st = 0; continue;
     }
     const ch = line[i];
-    // line comment
-    if (cfg.line && line.startsWith(cfg.line, i)) { out += '<span class="c">' + esc(line.slice(i)) + "</span>"; return { html: out, st: 0 }; }
-    // html comment
+    if (cfg.line && line.startsWith(cfg.line, i)) { emit("c", line.slice(i)); return 0; }
     if (lang === "html" && line.startsWith("<!--", i)) {
       const end = line.indexOf("-->", i);
-      if (end === -1) { out += '<span class="c">' + esc(line.slice(i)) + "</span>"; return { html: out, st: 1 }; }
-      out += '<span class="c">' + esc(line.slice(i, end + 3)) + "</span>"; i = end + 3; continue;
+      if (end === -1) { emit("c", line.slice(i)); return 4; }
+      emit("c", line.slice(i, end + 3)); i = end + 3; continue;
     }
-    // css/ diff block comment opener
     if (cfg.block && line.startsWith("/*", i)) {
       const end = line.indexOf("*/", i + 2);
-      if (end === -1) { out += '<span class="c">' + esc(line.slice(i)) + "</span>"; return { html: out, st: 1 }; }
-      out += '<span class="c">' + esc(line.slice(i, end + 2)) + "</span>"; i = end + 2; continue;
+      if (end === -1) { emit("c", line.slice(i)); return 1; }
+      emit("c", line.slice(i, end + 2)); i = end + 2; continue;
     }
-    // python triple string
-    if (lang === 'py' && line.startsWith('"""', i)) {
+    if (lang === "py" && line.startsWith('"""', i)) {
       const end = line.indexOf('"""', i + 3);
-      if (end === -1) { out += '<span class="s">' + esc(line.slice(i)) + "</span>"; return { html: out, st: 2 }; }
-      out += '<span class="s">' + esc(line.slice(i, end + 3)) + "</span>"; i = end + 3; continue;
+      if (end === -1) { emit("s", line.slice(i)); return 2; }
+      emit("s", line.slice(i, end + 3)); i = end + 3; continue;
     }
-    // strings
-    if (ch === '"' || ch === "'" || ch === "`") {
-      if (lang === "rs" && (line[i + 1] === '"' || line[i + 1] === "'")) { // raw strings r#"..."#
-        let j = i + 1;
-        let hash = 0;
-        while (line[j] === "#") { hash++; j++; }
-        if (line[j] === ch) {
-          const close = ch + "#".repeat(hash);
-          const end = line.indexOf(close, j + 1);
-          if (end === -1) { out += '<span class="s">' + esc(line.slice(i)) + "</span>"; return { html: out, st: 0 }; }
-          out += '<span class="s">' + esc(line.slice(i, end + close.length)) + "</span>";
-          i = end + close.length; continue;
-        }
+    // rust raw string r"x", r#"x"#, br"x": checked before identifiers so the r
+    // is not read as a name
+    if (lang === "rs" && (ch === "r" || (ch === "b" && line[i + 1] === "r")) && !/[A-Za-z0-9_]/.test(line[i - 1] || "")) {
+      let j = ch === "b" ? i + 1 : i, hash = 0;
+      while (line[j + 1] === "#") { hash++; j++; }
+      if (line[j + 1] === '"') {
+        hash = Math.min(hash, 8);
+        const close = '"' + "#".repeat(hash);
+        const end = line.indexOf(close, j + 2);
+        if (end === -1) { emit("s", line.slice(i)); return 10 + hash; }
+        emit("s", line.slice(i, end + close.length)); i = end + close.length; continue;
       }
+    }
+    // rust lifetime or loop label ('a, 'static, '_): a quote followed by a name
+    // and no closing quote is not a char literal, so it must not open a string
+    if (lang === "rs" && ch === "'" && /[A-Za-z_]/.test(line[i + 1] || "") && line[i + 2] !== "'") {
+      let j = i + 1;
+      while (j < L && /[A-Za-z0-9_]/.test(line[j])) j++;
+      emit("k", line.slice(i, j)); i = j; continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
       let j = i + 1;
       while (j < L) {
         if (line[j] === "\\") { j += 2; continue; }
         if (line[j] === ch) break;
         j++;
       }
-      out += '<span class="s">' + esc(line.slice(i, Math.min(j + 1, L))) + "</span>";
+      // a template literal runs past the line end, a plain quote does not
+      if (j >= L && ch === "`" && (lang === "js" || lang === "ts")) { emit("s", line.slice(i)); return 3; }
+      emit("s", line.slice(i, Math.min(j + 1, L)));
       i = j + 1; continue;
     }
-    // numbers
-    if (ch >= "0" && ch <= "9" || (ch === "." && i + 1 < L && line[i + 1] >= "0" && line[i + 1] <= "9")) {
+    if (out && ((ch >= "0" && ch <= "9") || (ch === "." && line[i + 1] >= "0" && line[i + 1] <= "9"))) {
       let j = i;
       while (j < L && /[0-9a-fA-FxXoObB._]/.test(line[j])) j++;
-      out += '<span class="n">' + esc(line.slice(i, j)) + "</span>";
-      i = j; continue;
+      // 1e-9: the run stops on the sign because e counts as a hex digit
+      if ((line[j] === "-" || line[j] === "+") && /[eE]$/.test(line.slice(i, j)) && line[j + 1] >= "0" && line[j + 1] <= "9") {
+        j++;
+        while (j < L && /[0-9_]/.test(line[j])) j++;
+      }
+      emit("n", line.slice(i, j)); i = j; continue;
     }
-    // identifiers / keywords — start ⊆ continue set, else @/# alone never advances i
     if (/[A-Za-z_$]/.test(ch)) {
       let j = i;
       while (j < L && /[A-Za-z0-9_$]/.test(line[j])) j++;
+      if (!out) { i = j; continue; }
       const w = line.slice(i, j);
-      if (kws.has(w)) out += '<span class="k">' + esc(w) + "</span>";
-      else if (/^[A-Z]/.test(w)) out += '<span class="t">' + esc(w) + "</span>";
-      else if (line[j] === "(") out += '<span class="f">' + esc(w) + "</span>";
-      else out += esc(w);
+      if (kws.has(ci ? w.toLowerCase() : w)) emit("k", w);
+      else if (/^[A-Z]/.test(w)) emit("t", w);
+      else if (line[j] === "(" || (line[j] === "!" && lang === "rs")) emit("f", w);
+      else emit("", w);
       i = j; continue;
     }
-    // punctuation dim
-    if (/[{}()\[\];,.:=+\-*/%<>!&|^~?@#]/.test(ch)) {
-      out += '<span class="p">' + esc(ch) + "</span>";
-      i++; continue;
-    }
-    out += esc(ch);
-    i++;
+    if (/[{}()\[\];,.:=+\-*/%<>!&|^~?@#]/.test(ch)) { emit("p", ch); i++; continue; }
+    emit("", ch); i++;
   }
-  return { html: out, st: 0 };
+  return 0;
 }
-// precompute block-comment/string states for a whole file — state-only
-// scanner (no HTML building) so 100k-line files don't freeze the thread
-function hlStates(lines, lang) {
-  const cfg = lang ? LANGS[lang] : null;
-  const st = new Uint8Array(lines.length);
-  if (!cfg || (!cfg.block && lang !== "py" && lang !== "html")) return st;
-  const block = cfg.block || "";
-  let cur = 0;
-  for (let i = 0; i < lines.length; i++) {
-    st[i] = cur;
-    const line = lines[i];
-    let pos = 0;
-    const L = line.length;
-    while (pos < L) {
-      if (cur === 1) {
-        const end = block ? line.indexOf("*/", pos) : -1;
-        if (end === -1) break;
-        pos = end + 2; cur = 0; continue;
-      }
-      if (cur === 2) {
-        const end = line.indexOf('"""', pos);
-        if (end === -1) break;
-        pos = end + 3; cur = 0; continue;
-      }
-      if (lang === "html" && line.startsWith("<!--", pos)) {
-        const end = line.indexOf("-->", pos);
-        if (end === -1) { cur = 1; break; }
-        pos = end + 3; continue;
-      }
-      if (block && line.startsWith("/*", pos)) {
-        const end = line.indexOf("*/", pos + 2);
-        if (end === -1) { cur = 1; break; }
-        pos = end + 2; continue;
-      }
-      if (lang === "py" && line.startsWith('"""', pos)) {
-        const end = line.indexOf('"""', pos + 3);
-        if (end === -1) { cur = 2; break; }
-        pos = end + 3; continue;
-      }
-      const ch = line[pos];
-      if (cfg.line && line.startsWith(cfg.line, pos)) break; // line comment ends the state scan
-      if (ch === '"' || ch === "'" || ch === "`") {
-        // skip string — prevents block markers inside strings from flipping state
-        let j = pos + 1;
-        while (j < L) {
-          if (line[j] === "\\") { j += 2; continue; }
-          if (line[j] === ch) break;
-          j++;
-        }
-        pos = j + 1; continue;
-      }
-      pos++;
-    }
+
+// markup for one line: escape the plain stretches once, wrap the coloured ones
+function hlLine(line, lang, stIn) {
+  const parts = [];
+  const st = hlScan(line, lang, stIn, parts);
+  if (parts.length === 1 && !parts[0][0]) return { html: esc(line), st };
+  let h = "", plain = "";
+  for (const [c, t] of parts) {
+    if (!c) { plain += t; continue; }
+    if (plain) { h += esc(plain); plain = ""; }
+    h += '<span class="' + c + '">' + esc(t) + "</span>";
   }
+  return { html: h + esc(plain), st };
+}
+
+// state before each line of a whole file. only comments, template literals and
+// raw strings carry over a line end, so other languages skip the scan entirely
+function hlStates(lines, lang) {
+  const st = new Uint8Array(lines.length);
+  const cfg = lang ? LANGS[lang] : null;
+  if (!cfg) return st;
+  if (!cfg.block && lang !== "py" && lang !== "js" && lang !== "ts" && lang !== "rs" && lang !== "html") return st;
+  let cur = 0;
+  for (let i = 0; i < lines.length; i++) { st[i] = cur; cur = hlScan(lines[i], lang, cur, null); }
   return st;
 }
 
@@ -1999,13 +2006,16 @@ async function showDiffFile(index) {
     if (!fd.hunks.length) { $("#diff-scroll").innerHTML = '<div class="binbox">no textual changes</div>'; return; }
     // build rows
     const rows = [];
-    let prev = null;
+    const rowHunk = [];   // hunk index per row, -1 for the "lines unchanged" gaps
+    const hunkRange = []; // [first, end) row range per hunk
+    let prev = null, hi = 0;
     for (const h of fd.hunks) {
       const gapOld = prev ? h.old_start - (prev.old_start + prev.old_count) : (h.old_count ? h.old_start - 1 : h.old_start);
       const gapNew = prev ? h.new_start - (prev.new_start + prev.new_count) : (h.new_count ? h.new_start - 1 : h.new_start);
       const gap = Math.max(gapOld, gapNew, 0);
-      if (gap > 0) rows.push(["g", `⋯ ${gap} lines unchanged`]);
-      rows.push(["h", `@@ -${h.old_start},${h.old_count} +${h.new_start},${h.new_count} @@`]);
+      if (gap > 0) { rows.push(["g", `⋯ ${gap} lines unchanged`]); rowHunk.push(-1); }
+      rows.push(["h", `@@ -${h.old_start},${h.old_count} +${h.new_start},${h.new_count} @@`]); rowHunk.push(hi);
+      const first = rows.length;
       let o = h.old_start, n = h.new_start;
       for (const l of h.lines) {
         let oc = "", nc = "";
@@ -2013,10 +2023,36 @@ async function showDiffFile(index) {
         else if (l.kind === "del") oc = o++;
         else { oc = o++; nc = n++; }
         rows.push([l.kind === "add" ? "add" : l.kind === "del" ? "del" : "ctx", oc, nc, l.text]);
+        rowHunk.push(hi);
       }
+      hunkRange.push([first, rows.length]);
       prev = h;
+      hi++;
     }
     const lang = langOf(file.path);
+    // state before a row, worked out per hunk the first time it is painted, so
+    // a comment or string opened earlier in the same hunk still colours the
+    // lines below it. it restarts at 0 at each hunk because scanning from the
+    // top of the file would cost more than the diff itself.
+    // a deleted line is not part of the new file, so it neither reads nor sets
+    // the state.
+    const states = new Map();
+    const stateAt = (k) => {
+      const h = rowHunk[k];
+      if (h < 0) return 0;
+      let st = states.get(h);
+      if (!st) {
+        const [a, b] = hunkRange[h];
+        st = new Uint8Array(b - a);
+        let cur = 0;
+        for (let r = a; r < b; r++) {
+          st[r - a] = cur;
+          if (rows[r][0] !== "del") cur = hlScan(rows[r][3], lang, cur, null);
+        }
+        states.set(h, st);
+      }
+      return st[k - hunkRange[h][0]];
+    };
     const LH = 20, HH = 26, GH = 24;
     const tops = new Int32Array(rows.length + 1);
     for (let k = 0; k < rows.length; k++) tops[k + 1] = tops[k] + (rows[k][0] === "h" ? HH : rows[k][0] === "g" ? GH : LH);
@@ -2028,7 +2064,7 @@ async function showDiffFile(index) {
       if (r[0] === "h") return `<div class="vrow hunkrow" style="top:%TOP%px;height:${HH}px;line-height:${HH - 4}px"><span class="ln"></span><span class="lc">${esc(r[1])}</span></div>`;
       if (r[0] === "g") return `<div class="vrow gaprow" style="top:%TOP%px;height:${GH}px;line-height:${GH}px"><span class="ln"></span><span class="lc">${esc(r[1])}</span></div>`;
       const cls = r[0] === "add" ? " add" : r[0] === "del" ? " del" : "";
-      const body = hlLine(r[3], lang, 0).html;
+      const body = hlLine(r[3], lang, stateAt(k)).html;
       return `<div class="vrow${cls}" style="top:%TOP%px"><span class="ln">${r[1]}</span><span class="ln" style="border-right:1px solid var(--bd);left:56px">${r[2]}</span><span class="lc" style="padding-left:12px">${body}</span></div>`;
     }, tops);
   } catch (e) {

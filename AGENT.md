@@ -225,7 +225,15 @@ Key corrections to older notes:
       on no branch) and returns the merge base, which is what GitHub diffs a PR
       against; the UI uses that as the base. Cost on tokio: 138 ms prepare
       (git merge-base over the full history) then the normal diff.
-- [ ] syntax highlighting (syntect, must be cached to keep ms claim)
+- [x] syntax highlighting: own tokenizer in the UI, no dependency and no
+      binary weight; it runs per visible row, one viewport costs 0.2 ms.
+      comment and string state carries across lines (block comments, python
+      triple quotes, js template literals, rust raw strings) and the compare
+      view walks each hunk, so a comment opened earlier in the hunk still
+      colours the lines below it. state restarts at 0 per hunk: scanning from
+      the top of the file would cost more than the diff.
+      lines over 600 chars stay plain, a single 1 MB minified line cost ~300 ms
+      before first paint. not a parser: no JSX, heredocs or per-language grammar.
 - [ ] word-level intra-line diff
 - [x] startup blob-cache pre-warm: the CLI prewarm reads HEAD's tree into
       the blob memo (24 MB budget, 1 MiB per-file cap, recursion bounded by
