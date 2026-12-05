@@ -175,6 +175,53 @@ fn fetch(repo: &RepoRef, mirror: &Path) -> Result<()> {
     run(cmd, repo)
 }
 
+/// Is this commit already in the mirror's object database? One `cat-file -e`
+/// covers both cases: the exit status is non-zero for a missing object and for
+/// an expression that does not resolve to a commit.
+pub fn has_commit(mirror: &Path, sha: &str) -> bool {
+    git()
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .current_dir(mirror)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Pull a pull request's head into the mirror. A mirror clone copies branches,
+/// and a fork PR's commits are on none of them, so `refs/pull/N/head` on the
+/// origin is the only copy reachable by number.
+pub fn fetch_pr(repo: &RepoRef, number: u64) -> Result<()> {
+    let path = mirror_path(repo);
+    if !path.join("HEAD").exists() {
+        bail!("{} is not mirrored yet", repo.canonical());
+    }
+    let mut cmd = git();
+    cmd.args([
+        "fetch",
+        "--no-tags",
+        "-q",
+        "origin",
+        &format!("refs/pull/{number}/head"),
+    ])
+    .current_dir(&path);
+    run(cmd, repo)
+}
+
+/// The point two commits split from. GitHub diffs a pull request head against
+/// this, not against wherever the base branch has moved since, so a stale base
+/// branch does not show up as changes the author never made.
+pub fn merge_base(mirror: &Path, a: &str, b: &str) -> Result<String> {
+    let out = git()
+        .args(["merge-base", a, b])
+        .current_dir(mirror)
+        .output()
+        .context("spawn git merge-base")?;
+    if !out.status.success() {
+        bail!("no merge base for {a} and {b}");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// Map git's stderr onto one actionable line. The web UI shows this verbatim,
 /// so the common failure modes get a real explanation.
 fn explain(stderr: &str, repo: &RepoRef) -> String {

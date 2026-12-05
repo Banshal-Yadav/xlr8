@@ -43,7 +43,7 @@ Flags: `--port <p>` (default: ephemeral), `--serve` (multi-repo), `--no-open`, `
 - **Commits**: paginate, per-commit +/-, activity strip, author rank
 - **Compare**: rename detection, edit-script diffs, windowed rendering
 - **Search**: fuzzy path matching, in-repo grep, blob viewer
-- **Pulls**: browse open PRs (`GITHUB_TOKEN` raises the rate limit)
+- **Pulls**: browse open PRs, click one for its files changed (`GITHUB_TOKEN` raises the rate limit)
 - **Perf bar**: live latency sparkline, cache meter, RAM/CPU
 
 <p align="center"><img src="assets/screenshot_commits.png" alt="Commits view" width="100%"></p>
@@ -95,6 +95,7 @@ Also runs on Android via Termux (tested on a Snapdragon 695); those early number
 | `GET /api/{owner}/{repo}/search?q&ref` | path and grep search |
 | `GET /api/{owner}/{repo}/file?base&head&path` | file hunks |
 | `GET /api/{owner}/{repo}/pulls` | open pull requests |
+| `POST /api/{owner}/{repo}/pr/{n}/prepare?base&head` | fetch a PR head, return its merge base |
 
 ## Built with
 

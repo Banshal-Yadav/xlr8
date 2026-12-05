@@ -192,6 +192,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/{owner}/{repo}/files", get(files))
         .route("/api/{owner}/{repo}/meta", get(meta))
         .route("/api/{owner}/{repo}/pulls", get(pulls))
+        .route("/api/{owner}/{repo}/pr/{number}/prepare", post(pr_prepare))
         .layer(middleware::from_fn(count_requests))
         .with_state(state)
 }
@@ -824,6 +825,60 @@ async fn pulls(
         .map_err(|e| api_err(e.into()))?
         .map_err(api_err)?;
     Ok(Json(PullsResp { pulls: list }))
+}
+
+#[derive(Deserialize)]
+struct PrQuery {
+    base: String,
+    head: String,
+}
+
+#[derive(Serialize)]
+struct PrPrepResp {
+    merge_base: String,
+    head: String,
+    fetched: bool,
+}
+
+/// Make a pull request comparable offline: fetch its head from the origin when
+/// the mirror does not have it (fork PRs live only on `refs/pull/N/head`), then
+/// report the merge base so the compare view can diff from the branch point.
+#[allow(clippy::type_complexity)]
+fn prepare_pr(
+    mirror: &std::path::Path,
+    repo: &mirror::RepoRef,
+    number: u64,
+    base: &str,
+    head: &str,
+) -> anyhow::Result<PrPrepResp> {
+    let mut fetched = false;
+    if !mirror::has_commit(mirror, head) {
+        mirror::fetch_pr(repo, number)?;
+        fetched = true;
+    }
+    if !mirror::has_commit(mirror, base) {
+        anyhow::bail!("base {base} is not in the mirror, sync the repo and retry");
+    }
+    Ok(PrPrepResp {
+        merge_base: mirror::merge_base(mirror, base, head)?,
+        head: head.to_string(),
+        fetched,
+    })
+}
+
+async fn pr_prepare(
+    Path((owner, repo, number)): Path<(String, String, u64)>,
+    Query(q): Query<PrQuery>,
+) -> Result<Json<PrPrepResp>, (StatusCode, String)> {
+    let r = mirror::RepoRef { owner, name: repo };
+    let (base, head) = (q.base, q.head);
+    let resp = tokio::task::spawn_blocking(move || {
+        prepare_pr(&mirror::mirror_path(&r), &r, number, &base, &head)
+    })
+    .await
+    .map_err(|e| api_err(e.into()))?
+    .map_err(api_err)?;
+    Ok(Json(resp))
 }
 
 fn api_err(e: anyhow::Error) -> (StatusCode, String) {

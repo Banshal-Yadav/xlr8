@@ -571,9 +571,9 @@ function mark(ms) {
   const sf = $("#sf-ms");
   if (sf) sf.textContent = txt;
 }
-async function api(path) {
+async function api(path, opts) {
   const t0 = performance.now();
-  const r = await fetch(path);
+  const r = await fetch(path, opts);
   if (!r.ok) throw new Error((await r.text().catch(() => "")) || r.status);
   const j = await r.json();
   mark(performance.now() - t0);
@@ -618,6 +618,8 @@ const S = {
   path: null,         // open file
   dir: "",            // viewed dir in main (files tab, no file)
   base: null, head: null,
+  pr: null,            // pull request number shown in the compare view
+  prTitle: "",
   wrap: false,
 };
 const treeCache = new Map();   // dir -> entries
@@ -945,7 +947,10 @@ function saveHash(push) {
   p.set("t", S.tab);
   if (S.ref !== "HEAD") p.set("ref", S.ref);
   if (S.path) p.set("p", S.path);
-  if (S.tab === "compare" && S.base) { p.set("b", S.base); p.set("h", S.head || S.base); }
+  if (S.tab === "compare" && S.base) {
+    p.set("b", S.base); p.set("h", S.head || S.base);
+    if (S.pr) p.set("pr", S.pr); // keeps the PR label across reloads and Back
+  }
   const s = "#" + p.toString();
   if (s === location.hash) return; // no-op
   if (push) history.pushState(null, "", s);
@@ -957,6 +962,7 @@ function loadHash() {
     repo: p.get("r"), tab: p.get("t") || "files",
     ref: p.get("ref") || "HEAD", path: p.get("p"),
     base: p.get("b"), head: p.get("h"),
+    pr: p.get("pr") ? Number(p.get("pr")) : null,
   };
 }
 // back/forward: re-apply when the hash actually differs from current state
@@ -983,6 +989,7 @@ addEventListener("hashchange", () => {
   if (S.tab === "compare" && (h.base !== S.base || h.head !== S.head)) {
     if (h.base) S.base = h.base;
     if (h.head) S.head = h.head;
+    S.pr = h.pr;
     fillRefSelect($("#base-ref"), S.base);
     fillRefSelect($("#head-ref"), S.head);
     runDiff();
@@ -1082,13 +1089,19 @@ async function onRepoChange(h = {}) {
   // on sync (same repo, no explicit base/head in hash) preserve user's range
   S.base = h.base || (sameRepo && S.base ? S.base : (names.includes(defRef) ? defRef + "~1" : defRef));
   S.head = h.head || (sameRepo && S.head ? S.head : defRef);
+    S.pr = h.pr || (sameRepo ? S.pr : null);
+    if (!S.pr) S.prTitle = "";
     $("#st-ref").textContent = S.ref;
     setTab(h.tab || (sameRepo ? S.tab : "files"), { silent: true });
     saveHash(); // keep hash in sync with actual state after any repo/sync change
     if (S.path && S.tab === "files") openFile(S.path);
     else if (S.tab === "search" && searchState.lastQ) doSearch();
     else if (S.tab === "commits") loadCommits();
-    else if (S.tab === "compare" && S.base && S.head) runDiff();
+    else if (S.tab === "compare" && S.base && S.head) {
+      // a PR hash restores commits the mirror may not hold yet, so resolve it
+      // before asking for a diff of commits that are not there
+      if (S.pr) preparePr().then(runDiff); else runDiff();
+    }
   } catch (e) { toast("repo load failed: " + e, { error: true }); return false; }
   return true;
 }
@@ -1187,8 +1200,9 @@ function renderSide() {
         sel.appendChild(o);
       }
     }
-    $("#base-ref").onchange = (e) => { S.base = e.target.value; saveHash(); };
-    $("#head-ref").onchange = (e) => { S.head = e.target.value; saveHash(); };
+    // a hand-picked ref is no longer that pull request
+    $("#base-ref").onchange = (e) => { S.base = e.target.value; S.pr = null; saveHash(); };
+    $("#head-ref").onchange = (e) => { S.head = e.target.value; S.pr = null; saveHash(); };
     $("#diff-btn").onclick = runDiff;
     $("#diff-filter").addEventListener("input", debounce(() => {
       if (!diffState.files) return;
@@ -1852,6 +1866,7 @@ const diffState = { summary: null, files: null, sel: -1, tok: 0, find: { matches
 function renderCompareMain(tb, c, hb) {
   tb.innerHTML = `
     <span class="mono">${esc(S.base || "?")}</span><span class="dim">…</span><span class="mono">${esc(S.head || "?")}</span>
+    ${S.pr ? `<span class="badge" title="${esc(S.prTitle || "")}">PR #${S.pr}</span>` : ""}
     <span class="grow"></span>
     <input id="diff-find" type="search" placeholder="find in diff  (Ctrl+F)" style="width:160px">
     <button id="diff-collapse">CLEAR</button>
@@ -2042,23 +2057,56 @@ function diffFindJump(dir) {
 }
 
 /* ── pulls tab ─────────────────────────────────────────── */
+let pullsList = [];
+
+/// Resolve a pull request for the compare view: fetch its head when the mirror
+/// does not have it, then diff from the merge base like GitHub does. Safe to
+/// call twice, a merge base resolves to itself.
+async function preparePr() {
+  if (!S.pr || !S.base || !S.head) return; // no range, nothing to resolve
+  const number = S.pr;
+  try {
+    const r = await api(`/api/${S.repo}/pr/${number}/prepare?base=${encodeURIComponent(S.base || "")}&head=${encodeURIComponent(S.head || "")}`, { method: "POST" });
+    if (S.pr !== number) return; // another PR was opened while this was in flight
+    if (r.merge_base) S.base = r.merge_base;
+    saveHash();
+  } catch (e) { toast("PR #" + number + ": " + (e.message || e), { error: true }); }
+}
+
+async function openPr(p) {
+  S.pr = p.number;
+  S.prTitle = p.title;
+  S.base = p.base_sha;
+  S.head = p.head_sha;
+  toast("loading PR #" + p.number + "…", { sticky: true, spin: true });
+  await preparePr();
+  if (S.pr !== p.number) return;
+  toast("PR #" + p.number, { ms: 1400 });
+  setTab("compare");
+}
+
 async function loadPullsSide() {
   const el = $("#pulls-side");
   try {
     const { pulls } = await api(`/api/${S.repo}/pulls`);
+    pullsList = pulls;
     el.innerHTML = pulls.map(p => `
-      <div class="lrow" style="height:auto;padding:8px 10px;align-items:flex-start;flex-direction:column;gap:3px;cursor:default">
+      <div class="lrow${S.pr === p.number ? " sel" : ""}" data-pr="${p.number}" title="show files changed" style="height:auto;padding:8px 10px;align-items:flex-start;flex-direction:column;gap:3px;cursor:pointer">
         <div style="display:flex;gap:8px;width:100%;align-items:center">
           <span class="badge">#${p.number}</span>
           <span class="grow" style="font-weight:600">${esc(p.title)}</span>
         </div>
         <div class="dim" style="font-size:11px">${esc(p.base_ref)} ← ${esc(p.head_ref)} · @${esc(p.user)} · ${esc(p.state)} · ${fmtRel(Math.floor(new Date(p.updated_at).getTime() / 1000))}</div>
       </div>`).join("") || '<div class="empty">no open pull requests</div>';
+    el.querySelectorAll(".lrow[data-pr]").forEach(r => r.onclick = () => {
+      const p = pullsList.find(x => x.number === +r.dataset.pr);
+      if (p) openPr(p);
+    });
   } catch (e) { el.innerHTML = `<div class="empty">PR load failed<br><span class="dim">${esc(String(e))}</span><br><span class="dim">set GITHUB_TOKEN if rate-limited</span></div>`; }
 }
 function renderPullsMain(tb, c, hb) {
   tb.innerHTML = `<span class="dim">PULL REQUESTS</span><span class="grow"></span><span class="dim">open PRs from GitHub API</span>`;
-  c.innerHTML = '<div class="empty" style="padding-top:80px">Pull requests are listed in the sidebar.<br><span class="dim">requires network + optional GITHUB_TOKEN</span></div>';
+  c.innerHTML = '<div class="empty" style="padding-top:80px">Click a pull request in the sidebar to see the files it changes.<br><span class="dim">diffs run locally from the merge base; listing needs network + optional GITHUB_TOKEN</span></div>';
   hb.innerHTML = "";
 }
 

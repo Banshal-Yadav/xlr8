@@ -76,6 +76,15 @@ impl Sandbox {
         commit(&fx, "initial", "2026-01-01T00:00:00 +0000");
         git(&fx, &["tag", "v1"], None);
 
+        // a branch off the first commit, the way a pull request looks: the
+        // merge base is not the base branch tip
+        git(&fx, &["checkout", "-q", "-b", "pr-branch"], None);
+        std::fs::create_dir_all(fx.join("docs")).unwrap();
+        std::fs::write(fx.join("docs/pr-note.md"), "PR body\n").unwrap();
+        git(&fx, &["add", "-A"], None);
+        commit(&fx, "pr work", "2026-01-01T12:00:00 +0000");
+        git(&fx, &["checkout", "-q", "main"], None);
+
         std::fs::write(
             fx.join("src/main.rs"),
             "fn main() {\n    println!(\"two\");\n}\n",
@@ -207,6 +216,82 @@ impl Server {
         assert_eq!(status, 200, "GET {path}: {body}");
         serde_json::from_str(&body).unwrap_or_else(|e| panic!("GET {path}: bad json ({e}): {body}"))
     }
+}
+
+#[test]
+fn pull_request_prepare_diffs_from_the_merge_base() {
+    let sandbox = Sandbox::new();
+    let fixture = sandbox.fixture();
+    sandbox.mirror(&fixture);
+    let srv = Server::boot(&sandbox);
+
+    let v1 = git(&fixture, &["rev-parse", "v1"], None);
+    let main = git(&fixture, &["rev-parse", "main"], None);
+    let pr = git(&fixture, &["rev-parse", "pr-branch"], None);
+
+    let (status, body) = srv.request(
+        "POST",
+        &format!("/api/acme/fixture/pr/7/prepare?base={main}&head={pr}"),
+        None,
+    );
+    assert_eq!(status, 200, "prepare: {body}");
+    let p: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(p["merge_base"], v1, "not the branch point: {body}");
+    assert_eq!(p["head"], pr);
+    assert_eq!(p["fetched"], false, "branch already mirrored: {body}");
+
+    // the range the UI opens now holds only what the branch added
+    let diff = srv.json(&format!("/api/acme/fixture/diff?base={v1}&head={pr}"));
+    let files = diff["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1, "files: {files:?}");
+    assert_eq!(files[0]["path"], "docs/pr-note.md");
+}
+
+#[test]
+fn pull_request_head_is_fetched_when_the_mirror_lacks_it() {
+    let sandbox = Sandbox::new();
+    let fixture = sandbox.fixture();
+    let mirror = sandbox.mirror(&fixture);
+    let srv = Server::boot(&sandbox);
+
+    // work that lands after the mirror was made and lives only on
+    // refs/pull/9/head, the way a fork PR does
+    let main = git(&fixture, &["rev-parse", "main"], None);
+    git(&fixture, &["checkout", "-q", "-b", "fork-branch"], None);
+    std::fs::write(fixture.join("fork.txt"), "from a fork\n").unwrap();
+    git(&fixture, &["add", "-A"], None);
+    commit(&fixture, "fork work", "2026-01-03T00:00:00 +0000");
+    let head = git(&fixture, &["rev-parse", "HEAD"], None);
+    git(&fixture, &["update-ref", "refs/pull/9/head", &head], None);
+    git(&fixture, &["checkout", "-q", "main"], None);
+    git(&fixture, &["branch", "-q", "-D", "fork-branch"], None);
+
+    let armed = Command::new("git")
+        .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
+        .current_dir(&mirror)
+        .status()
+        .expect("spawn git cat-file")
+        .success();
+    assert!(
+        !armed,
+        "mirror already has the fork commit, test proves nothing"
+    );
+
+    let (status, body) = srv.request(
+        "POST",
+        &format!("/api/acme/fixture/pr/9/prepare?base={main}&head={head}"),
+        None,
+    );
+    assert_eq!(status, 200, "prepare: {body}");
+    let p: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(p["fetched"], true, "head should have been fetched: {body}");
+    assert_eq!(p["merge_base"], main, "branched off main tip: {body}");
+
+    // and the commit is usable now
+    let diff = srv.json(&format!("/api/acme/fixture/diff?base={main}&head={head}"));
+    let files = diff["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1, "files: {files:?}");
+    assert_eq!(files[0]["path"], "fork.txt");
 }
 
 #[test]

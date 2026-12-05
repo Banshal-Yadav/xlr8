@@ -35,7 +35,8 @@ AGENT.md         this file (project guide for AI agents)
 src/main.rs      CLI (hand-rolled, no clap), startup, serve loop
 src/cli.rs       arg parsing + usage text
 src/mirror.rs    RepoRef parse (URL or owner/repo), clone/fetch (shells out
-                 to git), cached_repos, cache_dir. POST /api/sync takes
+                 to git), has_commit / fetch_pr (refs/pull/N/head) / merge_base
+                 for the Pulls tab, cached_repos, cache_dir. POST /api/sync takes
                  owner/repo or a GitHub URL and returns the canonical name;
                  400 = unparseable input, 502 = upstream failure (github down,
                  repo missing/private, stalled transfer) with git's real reason
@@ -218,7 +219,12 @@ Key corrections to older notes:
 - [x] smoke test on Windows laptop (`cargo build --release`, open UI;
       re-measured 2026-10-16, docs/BENCHMARKS.md)
 - [x] virtualized diff rendering (only visible lines in DOM)
-- [ ] PR "files changed" tab using local diff of PR head/base SHAs
+- [x] PR "files changed": clicking a PR in the Pulls sidebar opens the
+      compare view on it. `POST /api/{o}/{r}/pr/{n}/prepare?base&head` fetches
+      the head from `refs/pull/N/head` when the mirror lacks it (fork PRs are
+      on no branch) and returns the merge base, which is what GitHub diffs a PR
+      against; the UI uses that as the base. Cost on tokio: 138 ms prepare
+      (git merge-base over the full history) then the normal diff.
 - [ ] syntax highlighting (syntect, must be cached to keep ms claim)
 - [ ] word-level intra-line diff
 - [x] startup blob-cache pre-warm: the CLI prewarm reads HEAD's tree into
