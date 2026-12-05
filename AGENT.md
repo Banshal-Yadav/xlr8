@@ -217,12 +217,15 @@ Key corrections to older notes:
       output unchanged from pre-pass build
 - [x] smoke test on Windows laptop (`cargo build --release`, open UI;
       re-measured 2026-10-16, docs/BENCHMARKS.md)
-- [ ] virtualized diff rendering (only visible lines in DOM)
+- [x] virtualized diff rendering (only visible lines in DOM)
 - [ ] PR "files changed" tab using local diff of PR head/base SHAs
 - [ ] syntax highlighting (syntect, must be cached to keep ms claim)
 - [ ] word-level intra-line diff
-- [ ] startup blob-cache pre-warm (response cache covers repeats; cold
-      first request still pays repo open + pack fill)
+- [x] startup blob-cache pre-warm: the CLI prewarm reads HEAD's tree into
+      the blob memo (24 MB budget, 1 MiB per-file cap, recursion bounded by
+      the budget). tokio `master~300..master` first diff: 18.9 → 14.2 ms
+      (release, median of 8 interleaved cold starts); boot time unchanged
+      (1061 → 1068 ms, dominated by the sync fetch).
 
 ## Conventions
 
