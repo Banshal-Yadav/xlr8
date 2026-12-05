@@ -52,9 +52,15 @@ src/rewrite.rs   custom parallel rename detector (see perf gotchas)
 src/github.rs    PR list client
 src/server.rs    axum routes + response cache (serialized JSON per
                  mirror+request, cleared on sync) + TCP_NODELAY + embedded UI
+src/search.rs    per-ref flat path index (fuzzy path mask + subsequence scan)
+                 fused with a budget-bounded blob grep (1.2 s cap) and the
+                 /blob viewer path
+src/tree.rs      directory listing (one level) + per-file meta — newest-first
+                 commit walk until the blob at `path` differs from parent
 assets/index.html  UI (vanilla JS, tabs: Commits / Compare / Pulls)
 bench/gen_stress.sh  synthetic 2000-file fixture generator
 bench/gen_million.sh synthetic 1M-line-diff fixture generator
+bench/gen_million.py same fixture generator (python port, used on Windows)
 bench/benchlib.py    shared harness helpers (server boot, keep-alive GET)
 bench/absbench.py    git/cold/disk/warm harness (6 ranges, --threads N, --settle)
 bench/multipass.py   runs absbench N times, prints median-of-pass medians (the
@@ -209,7 +215,8 @@ Key corrections to older notes:
 - [x] sub-ms pass: typed JSON, TCP_NODELAY, Arc blob cache, response cache,
       inline micro-paths, debug-gated logs — warm endpoints 1.4–12 ms,
       output unchanged from pre-pass build
-- [ ] smoke test on Windows laptop (`cargo build --release`, open UI)
+- [x] smoke test on Windows laptop (`cargo build --release`, open UI;
+      re-measured 2026-10-16, docs/BENCHMARKS.md)
 - [ ] virtualized diff rendering (only visible lines in DOM)
 - [ ] PR "files changed" tab using local diff of PR head/base SHAs
 - [ ] syntax highlighting (syntect, must be cached to keep ms claim)
@@ -219,6 +226,10 @@ Key corrections to older notes:
 
 ## Conventions
 
+- Engine regression tests live in `#[cfg(test)] mod tests` at the bottom of
+  `diff.rs` (stats, rows, hunk headers, binary window) and `rewrite.rs`
+  (similarity estimate, line hashing, `dir_of`) — the CI gate runs them on
+  all three platforms.
 - Errors: `anyhow` everywhere; HTTP handlers map to `(StatusCode, String)`.
 - Blocking gix work runs in `spawn_blocking` — keep it that way.
 - No comments in code unless explaining a non-obvious trick.

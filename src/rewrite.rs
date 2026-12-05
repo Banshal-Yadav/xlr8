@@ -453,3 +453,67 @@ pub fn detect(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_blobs_are_full_similarity() {
+        let a = line_hashes(b"fn main() {\n    println!(\"hi\");\n}\n");
+        let b = a.clone();
+        let len = a.iter().map(|&(_, l)| l as usize).sum();
+        assert_eq!(similarity_estimate(&a, &b, len, len), 1.0);
+    }
+
+    #[test]
+    fn disjoint_blobs_are_zero() {
+        let a = line_hashes(b"alpha\nbeta\n");
+        let b = line_hashes(b"gamma\ndelta\n");
+        assert_eq!(similarity_estimate(&a, &b, 11, 12), 0.0);
+    }
+
+    #[test]
+    fn empty_side_is_not_similar_to_a_real_blob() {
+        assert_eq!(similarity_estimate(&[], &[], 0, 0), 1.0);
+        let a = line_hashes(b"a\n");
+        assert_eq!(similarity_estimate(&a, &[], 2, 0), 0.0);
+        assert_eq!(similarity_estimate(&[], &a, 0, 2), 0.0);
+    }
+
+    #[test]
+    fn similarity_is_byte_weighted_not_line_counted() {
+        // one shared long line out of two lines each side: line-count
+        // similarity would say 0.5, git's byte weighting says ~0.92
+        let keep: &[u8] = b"keep_me_long_line_here\n";
+        let old = [keep, b"x\n".as_slice()].concat();
+        let new = [keep, b"y\n".as_slice()].concat();
+        let est = similarity_estimate(&line_hashes(&old), &line_hashes(&new), old.len(), new.len());
+        assert!(est > 0.9 && est < 1.0, "byte-weighted estimate was {est}");
+    }
+
+    #[test]
+    fn line_hashes_keep_terminators() {
+        assert_eq!(line_hashes(b"").len(), 0);
+        assert_eq!(line_hashes(b"a\nb\n").len(), 2);
+        assert_eq!(line_hashes(b"a\nb").len(), 2);
+        assert_eq!(line_hashes(b"\n\n").len(), 2);
+        let lens: Vec<u32> = line_hashes(b"ab\nc\n").iter().map(|&(_, l)| l).collect();
+        assert_eq!(lens, vec![3, 2]);
+    }
+
+    #[test]
+    fn line_hash_separates_content_and_length() {
+        assert_eq!(fx64(b"abc"), fx64(b"abc"));
+        assert_ne!(fx64(b"abc"), fx64(b"abd"));
+        // the length is folded in, so a stripped terminator changes the hash
+        assert_ne!(fx64(b"abc"), fx64(b"abc\n"));
+    }
+
+    #[test]
+    fn dir_of_splits_at_last_slash() {
+        assert_eq!(dir_of(b"src/main.rs"), b"src".as_slice());
+        assert_eq!(dir_of(b"a/b/c.rs"), b"a/b".as_slice());
+        assert_eq!(dir_of(b"main.rs"), b"".as_slice());
+    }
+}

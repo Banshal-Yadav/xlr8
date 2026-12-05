@@ -1026,3 +1026,87 @@ pub fn refs(mirror: &Path) -> Result<Vec<RefInfo>> {
     }
     Ok(v)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_input_has_no_changes() {
+        assert_eq!(line_stats(b"a\nb\nc\n", b"a\nb\nc\n"), (0, 0));
+    }
+
+    #[test]
+    fn changed_line_counts_once_each_way() {
+        assert_eq!(line_stats(b"a\nb\nc\n", b"a\nx\nc\n"), (1, 1));
+    }
+
+    #[test]
+    fn eof_newline_change_is_a_real_change() {
+        // git counts an EOF-newline-only edit as +1/-1 because tokens keep
+        // their terminators; a naive line split would report nothing.
+        assert_eq!(line_stats(b"a\nb", b"a\nb\n"), (1, 1));
+        assert_eq!(line_stats(b"", b"a\n"), (1, 0));
+        assert_eq!(line_stats(b"a\n", b""), (0, 1));
+    }
+
+    #[test]
+    fn diff_rows_are_context_then_deletion_then_addition() {
+        let rows = diff_lines("a\nb\nc\n", "a\nx\nc\n");
+        let kinds: Vec<&str> = rows.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, vec!["ctx", "del", "add", "ctx"]);
+        assert_eq!(rows[1].1, "b");
+        assert_eq!(rows[2].1, "x");
+    }
+
+    #[test]
+    fn diff_rows_strip_line_terminators() {
+        let rows = diff_lines("a\r\nb\r\n", "a\r\nc\r\n");
+        assert!(rows
+            .iter()
+            .all(|(_, t)| !t.contains('\r') && !t.ends_with('\n')));
+    }
+
+    #[test]
+    fn single_change_yields_one_hunk_with_three_lines_of_context() {
+        let old: String = (1..=10).map(|i| format!("{i}\n")).collect();
+        let new = old.replace("5\n", "five\n");
+        let hunks = build_hunks(diff_lines(&old, &new));
+        assert_eq!(hunks.len(), 1);
+        let h = &hunks[0];
+        // rows 1..9 (0-based): ctx 2,3,4 + del/add at 5 + ctx 6,7,8
+        assert_eq!((h.old_start, h.new_start), (2, 2));
+        assert_eq!((h.old_count, h.new_count), (7, 7));
+        assert_eq!(h.lines.len(), 8);
+        assert_eq!(h.lines.iter().filter(|l| l.kind == "del").count(), 1);
+        assert_eq!(h.lines.iter().filter(|l| l.kind == "add").count(), 1);
+    }
+
+    #[test]
+    fn distant_changes_split_into_separate_hunks() {
+        let mut lines: Vec<String> = (1..=30).map(|i| format!("{i}\n")).collect();
+        let old = lines.concat();
+        lines[1] = "two\n".to_string();
+        lines[19] = "twenty\n".to_string();
+        let new = lines.concat();
+        let hunks = build_hunks(diff_lines(&old, &new));
+        assert_eq!(hunks.len(), 2);
+        assert!(hunks[0].old_start < hunks[1].old_start);
+        assert!(hunks[0].old_start > 0 && hunks[1].new_start > hunks[0].new_start);
+    }
+
+    #[test]
+    fn unchanged_input_produces_no_hunks() {
+        assert!(build_hunks(diff_lines("a\nb\n", "a\nb\n")).is_empty());
+    }
+
+    #[test]
+    fn binary_detection_matches_git_window() {
+        assert!(has_nul(b"abc\0"));
+        assert!(!has_nul(b"plain text\n"));
+        // git only looks at the first 8000 bytes
+        let mut long = vec![b'x'; 8001];
+        long[8000] = 0;
+        assert!(!has_nul(&long));
+    }
+}
