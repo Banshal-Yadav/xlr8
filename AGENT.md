@@ -87,8 +87,9 @@ way (no `libc`/`nix`, no hardcoded `/tmp` paths; use `PathBuf`,
 (clone/fetch shells out to `git`; Git for Windows counts).
 
 Release profile: `lto="fat"`, `codegen-units=1`, `strip=true`,
-`panic="abort"` — binary ≈ **5.1 MB**. Keep it that way: dependency changes
-need a reason.
+`panic="abort"`, `opt-level="s"` (size setting; interleaved A/B against
+opt-level 3 showed no regression, see Status). Binary = **4,531,712 bytes
+(4.53 MB)**. Keep it that way: dependency changes need a reason.
 
 ### Windows laptop
 
@@ -234,12 +235,25 @@ Key corrections to older notes:
       the top of the file would cost more than the diff.
       lines over 600 chars stay plain, a single 1 MB minified line cost ~300 ms
       before first paint. not a parser: no JSX, heredocs or per-language grammar.
-- [ ] word-level intra-line diff
+- [x] word-level intra-line diff: paired deleted/added lines mark only the
+      changed tokens (stronger red/green span around the syntax colour). runs
+      lazily in the UI on first paint of either line, common token ends are
+      trimmed before a bounded LCS on the middle, lines over 600 chars and
+      pairs sharing no token are skipped. no server cost.
 - [x] startup blob-cache pre-warm: the CLI prewarm reads HEAD's tree into
       the blob memo (24 MB budget, 1 MiB per-file cap, recursion bounded by
       the budget). tokio `master~300..master` first diff: 18.9 → 14.2 ms
       (release, median of 8 interleaved cold starts); boot time unchanged
       (1061 → 1068 ms, dominated by the sync fetch).
+- [x] binary size pass: release `opt-level="s"` adopted after an interleaved
+      A/B (7 cold reps per variant, order alternated per rep; rg91, tokio867,
+      libuv495, stress2000): paired median ratios 0.91x / 0.71x / 1.01x / 1.05x,
+      warm medians unchanged within noise, file totals identical; a second
+      interleaved run on the million ranges gave paired ratios 1.03x
+      (add1M) and 1.02x (mod500k). binary
+      5,844,480 → 4,531,712 bytes. a rustls-to-native-tls swap (3,784,192
+      bytes at opt-level s in a scratch build) was not adopted: opt-level s
+      already meets the 5 MB aim without the platform risk.
 
 ## Conventions
 

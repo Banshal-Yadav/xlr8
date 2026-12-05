@@ -24,7 +24,7 @@ cd xlr8
 cargo build --release
 ```
 
-Building needs [rustup](https://rustup.rs). Running needs `git` on your `PATH`, which xlr8 calls for cloning and syncing. The binary is ~5 MB.
+Building needs [rustup](https://rustup.rs). Running needs `git` on your `PATH`, which xlr8 calls for cloning and syncing. The binary is ~4.5 MB.
 
 ## Usage
 
@@ -66,6 +66,8 @@ Windows 11, Ryzen 7 7735HS (8C/16T), NVMe. Every xlr8 figure is a **median of 3 
 | 20k-line file (synthetic) | 2002 | 68 ms | 40 ms | 26 ms (1.5x) | 39 ms (1.0x) | 0.17 ms |
 | +1M lines added (synthetic) | 2500 | 121 ms | 94 ms | 68 ms (1.4x) | 120 ms (0.8x) | 0.18 ms |
 | +/-250k lines modified (synthetic) | 1250 | 107 ms | 81 ms | 31 ms (2.6x) | 88 ms (0.9x) | 0.17 ms |
+
+Re-checked 2026-12-05 for the 0.2.5 size build: same-session interleaved runs found no regression (see docs/BENCHMARKS.md).
 
 The `(x)` factors are **git internal divided by xlr8 cold**; above 1 means xlr8 is faster.
 

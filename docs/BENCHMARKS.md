@@ -256,4 +256,32 @@ Totals (files/additions/deletions) compared per range against
 
 An earlier run (Poco X4 Pro 5G, aarch64, Termux→Ubuntu PRoot) is kept in git
 history. PRoot traps every syscall via ptrace, so those numbers are a pessimal
-floor — the Windows laptop above is 2–4× faster cold.
+floor — the Windows laptop above is 2—4× faster cold.
+
+## Recheck 2026-12-05 (v0.2.5, opt-level s)
+
+Binary size went from 5,844,480 to 4,531,712 bytes with release
+`opt-level = "s"`. Regression evidence is same-session interleaved A/B
+against the opt-level 3 build (7 cold reps per variant, order alternated
+per rep, cmp caches wiped per rep, totals identical on every range):
+
+| range | paired median ratio (s / 3) |
+|---|---:|
+| rg91 | 0.91x |
+| tokio867 | 0.71x |
+| libuv495 | 1.01x |
+| stress2000 | 1.05x |
+| million_add1M | 1.03x |
+| million_mod500k | 1.02x |
+
+Warm medians were unchanged within noise in both runs. The tables above
+are the October published session and are kept as-is: a full multipass
+re-run on 2026-12-05 (3 passes x 5 reps, final binary) gave cold medians
+of rg91 85.0 ms, rg252 41.8 ms, tokio867 40.1 ms, libuv495 28.7 ms,
+stress2000 40.8 ms, stressgiant 13.9 ms at 16 threads and 83.4 / 53.0 /
+119.7 / 82.7 / 230.7 / 35.2 ms at 1 thread, with git wall also slower
+that session (tokio 132 ms vs 119 ms in October). Cross-session absolute
+values are not the regression signal; the paired ratios above are.
+Million ranges, final binary cold medians: 107.4 ms and 30.9 ms (16T),
+137.9 ms and 94.4 ms (1T). Linux check in WSL: 4,804,568 bytes at
+opt-level s vs 6,172,632 at opt-level 3, serving correctly.
