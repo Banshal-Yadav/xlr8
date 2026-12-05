@@ -284,6 +284,9 @@
   .vrow.add .ln { background: var(--bg1); color: var(--add); }
   .vrow.del { background: var(--delbg); }
   .vrow.del .ln { background: var(--bg1); color: var(--del); }
+  .wd { border-radius: 2px; }
+  .vrow.add .wd { background: rgba(63, 185, 80, 0.55); box-shadow: inset 0 -2px 0 rgba(63, 185, 80, 0.9); }
+  .vrow.del .wd { background: rgba(248, 81, 73, 0.58); box-shadow: inset 0 -2px 0 rgba(248, 81, 73, 0.9); }
   .vrow.hunkrow, .vrow.gaprow {
     background: var(--bg2);
     color: var(--fg2);
@@ -885,18 +888,104 @@ function hlScan(line, lang, stIn, out) {
   return 0;
 }
 
-// markup for one line: escape the plain stretches once, wrap the coloured ones
+// markup for one line: escape the plain stretches once, wrap the coloured ones.
+// ranges, when given, are [start, end) spans of the plain text holding the
+// changed words of a replaced line; they nest around the syntax colour.
+function hlRender(parts, ranges) {
+  let h = "", pos = 0;
+  const push = (c, t, wd) => {
+    if (!t) return;
+    const e = esc(t);
+    const inner = c ? '<span class="' + c + '">' + e + "</span>" : e;
+    h += wd ? '<span class="wd">' + inner + "</span>" : inner;
+  };
+  for (const [c, t] of parts) {
+    const start = pos, end = pos + t.length;
+    pos = end;
+    if (!ranges) { push(c, t, false); continue; }
+    let cur = start;
+    for (const [a, b] of ranges) {
+      if (b <= start || a >= end) continue;
+      if (a > cur) push(c, t.slice(cur - start, a - start), false);
+      const cs = Math.max(a, cur), ce = Math.min(b, end);
+      if (ce > cs) push(c, t.slice(cs - start, ce - start), true);
+      cur = Math.max(cur, ce);
+    }
+    if (cur < end) push(c, t.slice(cur - start), false);
+  }
+  return h;
+}
 function hlLine(line, lang, stIn) {
   const parts = [];
   const st = hlScan(line, lang, stIn, parts);
   if (parts.length === 1 && !parts[0][0]) return { html: esc(line), st };
-  let h = "", plain = "";
-  for (const [c, t] of parts) {
-    if (!c) { plain += t; continue; }
-    if (plain) { h += esc(plain); plain = ""; }
-    h += '<span class="' + c + '">' + esc(t) + "</span>";
+  return { html: hlRender(parts, null), st };
+}
+function hlLineWd(line, lang, stIn, ranges) {
+  const parts = [];
+  hlScan(line, lang, stIn, parts);
+  return hlRender(parts, ranges);
+}
+// changed-token spans for a deleted/added line pair, as [oldRanges, newRanges]
+// in plain text offsets, or null when the pair shares no real token (then the
+// whole-line colours already say it all). common ends are trimmed first, so
+// the LCS pass over the middle stays tiny on normal code lines; a middle too
+// big to compare marks every token in it. whitespace tokens compare equal to
+// any whitespace, so a re-indent alone marks nothing.
+function wdTokens(line) {
+  const toks = [];
+  for (const m of line.matchAll(/[A-Za-z0-9_$]+|\s+|[^\sA-Za-z0-9_$]/g)) toks.push([m[0], m.index, m.index + m[0].length]);
+  return toks;
+}
+const wdEq = (a, b) => a === b || (/^\s+$/.test(a) && /^\s+$/.test(b));
+const wdWs = (t) => /^\s+$/.test(t);
+function wdRanges(oldLine, newLine) {
+  if (oldLine.length > HL_MAX || newLine.length > HL_MAX) return null;
+  const A = wdTokens(oldLine), B = wdTokens(newLine);
+  if (!A.length || !B.length) return null;
+  let p = 0;
+  while (p < A.length && p < B.length && wdEq(A[p][0], B[p][0])) p++;
+  let s = 0;
+  while (s < A.length - p && s < B.length - p && wdEq(A[A.length - 1 - s][0], B[B.length - 1 - s][0])) s++;
+  const aMid = A.slice(p, A.length - s), bMid = B.slice(p, B.length - s);
+  const fa = new Array(A.length).fill(false), fb = new Array(B.length).fill(false);
+  for (let i = p; i < A.length - s; i++) fa[i] = true;
+  for (let i = p; i < B.length - s; i++) fb[i] = true;
+  let matched = 0;
+  for (let i = 0; i < p; i++) if (!wdWs(A[i][0])) matched++;
+  for (let i = 0; i < s; i++) if (!wdWs(A[A.length - 1 - i][0])) matched++;
+  if (aMid.length && bMid.length && aMid.length * bMid.length <= 4096) {
+    const W = bMid.length + 1;
+    const dp = new Uint16Array((aMid.length + 1) * W);
+    for (let i = aMid.length - 1; i >= 0; i--) {
+      for (let j = bMid.length - 1; j >= 0; j--) {
+        dp[i * W + j] = wdEq(aMid[i][0], bMid[j][0])
+          ? dp[(i + 1) * W + j + 1] + 1
+          : Math.max(dp[(i + 1) * W + j], dp[i * W + j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < aMid.length && j < bMid.length) {
+      if (wdEq(aMid[i][0], bMid[j][0])) {
+        fa[p + i] = false; fb[p + j] = false;
+        if (!wdWs(aMid[i][0])) matched++;
+        i++; j++;
+      } else if (dp[(i + 1) * W + j] >= dp[i * W + j + 1]) i++;
+      else j++;
+    }
   }
-  return { html: h + esc(plain), st };
+  if (!matched) return null;
+  const ranges = (toks, flags) => {
+    const out = [];
+    let start = -1;
+    for (let i = 0; i < toks.length; i++) {
+      if (flags[i] && start < 0) start = toks[i][1];
+      if (!flags[i] && start >= 0) { out.push([start, toks[i - 1][2]]); start = -1; }
+    }
+    if (start >= 0) out.push([start, toks[toks.length - 1][2]]);
+    return out;
+  };
+  return [ranges(A, fa), ranges(B, fb)];
 }
 
 // state before each line of a whole file. only comments, template literals and
@@ -2053,6 +2142,34 @@ async function showDiffFile(index) {
       }
       return st[k - hunkRange[h][0]];
     };
+    // pair each deleted line with the added line opposite it in the same
+    // replaced block, so a one-word edit can mark just that word. the token
+    // comparison runs lazily on the first paint of either line, then is cached.
+    const pairOf = new Map();
+    for (const [a, b] of hunkRange) {
+      let r = a;
+      while (r < b) {
+        if (rows[r][0] !== "del") { r++; continue; }
+        const d0 = r;
+        while (r < b && rows[r][0] === "del") r++;
+        const a0 = r;
+        while (r < b && rows[r][0] === "add") r++;
+        const n = Math.min(r - a0, a0 - d0);
+        for (let i = 0; i < n; i++) {
+          const p = { d: d0 + i, a: a0 + i, dr: null, ar: null, done: false };
+          pairOf.set(p.d, p); pairOf.set(p.a, p);
+        }
+      }
+    }
+    const pairRanges = (p, isAdd) => {
+      if (!p.done) {
+        p.done = true;
+        const w = wdRanges(rows[p.d][3], rows[p.a][3]);
+        if (w) { p.dr = w[0]; p.ar = w[1]; }
+      }
+      const out = isAdd ? p.ar : p.dr;
+      return out && out.length ? out : null;
+    };
     const LH = 20, HH = 26, GH = 24;
     const tops = new Int32Array(rows.length + 1);
     for (let k = 0; k < rows.length; k++) tops[k + 1] = tops[k] + (rows[k][0] === "h" ? HH : rows[k][0] === "g" ? GH : LH);
@@ -2064,7 +2181,9 @@ async function showDiffFile(index) {
       if (r[0] === "h") return `<div class="vrow hunkrow" style="top:%TOP%px;height:${HH}px;line-height:${HH - 4}px"><span class="ln"></span><span class="lc">${esc(r[1])}</span></div>`;
       if (r[0] === "g") return `<div class="vrow gaprow" style="top:%TOP%px;height:${GH}px;line-height:${GH}px"><span class="ln"></span><span class="lc">${esc(r[1])}</span></div>`;
       const cls = r[0] === "add" ? " add" : r[0] === "del" ? " del" : "";
-      const body = hlLine(r[3], lang, stateAt(k)).html;
+      const pr = pairOf.get(k);
+      const ranges = pr ? pairRanges(pr, r[0] === "add") : null;
+      const body = ranges ? hlLineWd(r[3], lang, stateAt(k), ranges) : hlLine(r[3], lang, stateAt(k)).html;
       return `<div class="vrow${cls}" style="top:%TOP%px"><span class="ln">${r[1]}</span><span class="ln" style="border-right:1px solid var(--bd);left:56px">${r[2]}</span><span class="lc" style="padding-left:12px">${body}</span></div>`;
     }, tops);
   } catch (e) {
